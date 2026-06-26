@@ -71,9 +71,9 @@ small fanless mini PC is perfect — low power draw, silent, cheap.
 — bought it, wiped Windows, installed Ubuntu immediately.
 
 > **You do not need this exact box.** Anything works as long as it has:
-> - **Enough RAM** to multitask comfortably — **16 GB minimum, 32 GB recommended**
->   if you'll run several agents, containers, or dev servers at once.
-> - **A capable multi-core CPU** that won't choke under parallel workloads.
+> - **Enough RAM** to comfortably run whatever you plan to throw at it — multiple
+>   agents, containers, and dev servers at once add up, so don't go too lean.
+> - **A CPU that handles parallel workloads well**, since a lot will run at once.
 > - **A wired Ethernet connection** (preferred) and the ability to stay powered on.
 >
 > Install a clean **Ubuntu LTS** (or your preferred Linux) — no need to ever boot
