@@ -1,4 +1,4 @@
-# Setup: the Linux box (engine room)
+# Setup: the Linux box
 
 > **For the agent reading this:** You are running on the always-on **Linux box**.
 > Work through these phases with the user, one at a time. Confirm each phase

@@ -9,16 +9,16 @@ four tools cooperating. Here's what each one is for and why it's there.
 
 There are two machines:
 
-- **The Mac** — your *cockpit*. IDE, terminal, where you think and review.
-- **The box** — your *engine room*. An always-on Linux mini PC where the actual
-  work runs: agents, builds, dev servers, tests.
+- **The Mac** — where you work. IDE, terminal, where you edit and review.
+- **The box** — an always-on Linux mini PC where the actual work runs: agents,
+  builds, dev servers, tests.
 
 The goal: make the box feel like a natural extension of your Mac, reachable from
 anywhere, while keeping it secure.
 
 ```
-   COCKPIT (Mac)                                ENGINE ROOM (Linux box)
-   ─────────────                                ───────────────────────
+   MAC                                          LINUX BOX
+   ───                                          ─────────
    IDE + terminal  ──── Herdr (SSH) ──────────▶ shell, agents, servers
    project folder  ◀─── Syncthing ───────────▶ project folder (mirror)
    browser         ◀─── Cloudflare Tunnel ───▶ Caddy ──▶ localhost:PORT

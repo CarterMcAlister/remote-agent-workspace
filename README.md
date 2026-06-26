@@ -13,7 +13,7 @@ it over the internet, so "where you are" stops mattering.
 ## The idea in one picture
 
 ```
-        YOUR MAC (the cockpit)                THE BOX (the engine room)
+              YOUR MAC                                THE BOX
    ┌──────────────────────────────┐       ┌──────────────────────────────┐
    │                              │       │   Always-on Linux mini PC     │
    │   IDE  ──────────────────────┼──SSH──┼─▶ agents / dev servers run    │
@@ -31,7 +31,7 @@ it over the internet, so "where you are" stops mattering.
                      from any network, over HTTPS
 ```
 
-**Close your Mac and the engine room keeps running.** Reopen it tomorrow on a
+**Close your Mac and the box keeps running.** Reopen it tomorrow on a
 different network and reconnect — nothing was lost, because nothing important was
 ever running on the Mac.
 

@@ -1,4 +1,4 @@
-# Setup: the Mac (cockpit)
+# Setup: the Mac
 
 > **For the agent reading this:** You are running on the **Mac**. Work through
 > these phases with the user. The Linux box should already be set up via
