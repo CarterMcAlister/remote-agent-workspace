@@ -14,14 +14,14 @@ There are two machines:
   builds, dev servers, tests.
 
 The goal: make the box feel like a natural extension of your Mac, reachable from
-anywhere, while keeping it secure.
+anywhere, while keeping it private.
 
 ```
-   MAC                                          LINUX BOX
-   ───                                          ─────────
-   IDE + terminal  ──── Herdr (SSH) ──────────▶ shell, agents, servers
-   project folder  ◀─── Syncthing ───────────▶ project folder (mirror)
-   browser         ◀─── Cloudflare Tunnel ───▶ Caddy ──▶ localhost:PORT
+   MAC                                             LINUX BOX
+   ───                                             ─────────
+   IDE + terminal  ──── Herdr (SSH over TS) ─────▶ shell, agents, servers
+   project folder  ◀─── Syncthing ──────────────▶ project folder (mirror)
+   browser         ◀─── Tailscale HTTPS ────────▶ TSDProxy ──▶ localhost:PORT
 ```
 
 ---
@@ -53,77 +53,93 @@ Mac and the box — **peer-to-peer, encrypted, no cloud**.
 
 ---
 
-## 3. Cloudflare Tunnel — secure ingress with no open ports
+## 3. Tailscale — the private network
 
-A [Cloudflare Tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
-runs as a small daemon (`cloudflared`) on the box. It makes an **outbound**
-connection to Cloudflare; all inbound traffic rides back down that tunnel.
-
-- **Why it matters:** you can reach the box from anywhere **without opening a
-  single router port, without a static IP, without exposing your home network.**
-- **What rides the tunnel:** your SSH route and every web app, each on its own
-  hostname.
-- **Security:** put **Cloudflare Access** in front so only *you* can reach these
-  hostnames — they're on the public internet otherwise.
+[Tailscale](https://tailscale.com/) creates a WireGuard-based private network
+(tailnet) between your devices. The Mac and the Linux box get stable names like:
 
 ```
-Browser anywhere ─https─▶ Cloudflare edge ─tunnel─▶ cloudflared ─http─▶ Caddy ─▶ app
-                          (HTTPS terminates       (outbound conn
-                           here, free SSL)          from the box)
+ai-box.<tailnet>.ts.net
+```
+
+- **Why it matters:** you can reach the box from anywhere **without opening router
+  ports, needing a static IP, or putting dev services on the public internet.**
+- **What rides the tailnet:** SSH, Syncthing discovery/traffic, TSDProxy hostnames,
+  and any other private service you choose.
+- **Security:** only devices/users in your tailnet can connect by default. Keep it
+  that way unless you intentionally enable Tailscale Funnel for a public service.
+
+```
+Mac SSH/browser ──▶ Tailscale mesh ──▶ ai-box.<tailnet>.ts.net ──▶ box
 ```
 
 ---
 
-## 4. Caddy — friendly names → local ports
+## 4. TSDProxy — tailnet names → local ports
 
-[Caddy](https://caddyserver.com/) is a tiny reverse proxy on the box. The tunnel
-forwards all web traffic to Caddy on port 80, and Caddy routes each hostname to
-the right local port.
+[TSDProxy](https://almeidapaulopt.github.io/tsdproxy/) is a reverse proxy that
+creates Tailscale nodes for your services and routes each one to a local target.
+It can discover Docker containers via labels, and it can also read a YAML list for
+host processes that are not running in Docker.
 
 - **Why it matters:** you run many apps on the box (`:3000`, `:5173`, `:6006`…).
-  Caddy lets each one have a clean URL like `app-dev.example.com` instead of
-  juggling port numbers.
-- **Add an app = add a few lines** to Caddy + one DNS record. No tunnel restart.
+  TSDProxy lets each one have a clean HTTPS URL like
+  `app-dev.<tailnet>.ts.net` instead of juggling port numbers.
+- **Add an app = add a list entry or Docker labels.** TSDProxy reloads list files
+  automatically, and Docker labels are picked up from the Docker socket.
 
-```caddyfile
-http://app-dev.example.com {
-    reverse_proxy localhost:5173
-}
+Static host-process example:
+
+```yaml
+review-dev:
+  ports:
+    443/https:
+      targets:
+        - http://host.docker.internal:3001
+```
+
+Docker-container example:
+
+```yaml
+labels:
+  tsdproxy.enable: "true"
+  tsdproxy.name: "storybook-dev"
+  tsdproxy.port.1: "443/https:6006/http"
 ```
 
 ---
 
-## The hostname scheme (and one important gotcha)
+## Hostname scheme
 
-Use **single-level** subdomains like `app-dev.example.com`, not two-level ones
-like `app.dev.example.com`.
-
-**Why:** Cloudflare's *free* Universal SSL covers the apex (`example.com`) and
-**one** wildcard level (`*.example.com`). A two-level name (`*.dev.example.com`)
-isn't covered and fails the TLS handshake at the edge unless you pay for Advanced
-Certificate Manager.
-
-So the convention throughout these docs is:
+Use service names that make sense in your tailnet:
 
 ```
-review-dev.example.com   → localhost:3001
-storybook-dev.example.com → localhost:6006
+review-dev.<tailnet>.ts.net     → localhost:3001 on the box
+storybook-dev.<tailnet>.ts.net  → localhost:6006 on the box
 ```
 
-One label deep → covered by the free `*.example.com` cert. ✅
+Unlike a public DNS + CDN setup, you do not need a public domain or wildcard DNS
+record for every app. TSDProxy creates Tailscale-backed hostnames, and Tailscale's
+MagicDNS resolves them for devices in your tailnet.
 
 ---
 
 ## How a new app goes live (the 30-second version)
 
-1. Run the dev server on the box, bound to `0.0.0.0:<port>`.
-2. Add a DNS route so `<app>-dev.example.com` points at the tunnel.
-3. Add a Caddy block mapping that hostname → `localhost:<port>`.
-4. Reload Caddy.
-5. (Recommended) Protect it with Cloudflare Access.
+For a host process:
 
-That's it — reachable over HTTPS from any network. Full commands are in
-[`setup-linux-box.md`](setup-linux-box.md).
+1. Run the dev server on the box, bound to `0.0.0.0:<port>`.
+2. Add `<app>-dev` to the TSDProxy proxy list with target `http://host.docker.internal:<port>`.
+3. Open `https://<app>-dev.<tailnet>.ts.net` from any tailnet device.
+
+For a Docker container:
+
+1. Add `tsdproxy.enable=true`, `tsdproxy.name=<app>-dev`, and any needed
+   `tsdproxy.port.*` labels.
+2. Recreate the container.
+3. Open `https://<app>-dev.<tailnet>.ts.net` from any tailnet device.
+
+Full commands are in [`setup-linux-box.md`](setup-linux-box.md).
 
 ---
 
@@ -132,7 +148,7 @@ That's it — reachable over HTTPS from any network. Full commands are in
 1. Morning, coffee shop. Open IDE + Herdr on the Mac → connected to the box.
 2. Tell an agent to refactor a service. It runs **on the box**.
 3. Watch files change live in your IDE (Syncthing mirroring them over).
-4. Open `https://app-dev.example.com` to see the running result.
+4. Open `https://app-dev.<tailnet>.ts.net` to see the running result.
 5. Laptop battery dying? Close it. The agent keeps going on the box.
 6. Evening, home. Reconnect. The work finished hours ago.
 

@@ -3,17 +3,16 @@
 > **For the agent reading this:** You are running on the **Mac**. Work through
 > these phases with the user. The Linux box should already be set up via
 > [`setup-linux-box.md`](setup-linux-box.md) — you'll need a few values from it
-> (the box's Syncthing **Device ID**, the **SSH hostname**, the **username**).
+> (the box's Syncthing **Device ID**, the **Tailscale hostname**, the **username**).
 > Confirm each phase before moving on.
 
-This guide connects your Mac to the box: **Herdr remote** for working on it,
-**Syncthing** for file mirroring, and an **SSH-over-Cloudflare** alias so you can
-reach the box from any network.
+This guide connects your Mac to the box: **Tailscale** for private networking,
+**Herdr remote** for working on it, and **Syncthing** for file mirroring.
 
 **Placeholders** — replace everywhere:
-- `example.com` → the user's domain
+- `<tailnet>` → the user's Tailscale tailnet DNS name, usually something like `example.ts.net`
 - `<user>` → the box's Linux username
-- `ssh-dev.example.com` → the SSH hostname configured on the box's tunnel
+- `ai-box.<tailnet>.ts.net` → the box's Tailscale MagicDNS hostname
 
 ---
 
@@ -21,28 +20,38 @@ reach the box from any network.
 
 ```bash
 # Install Homebrew if needed: https://brew.sh
-brew install cloudflared syncthing
+brew install --cask tailscale
+brew install syncthing
 ```
 
 You'll also need your **IDE** and **[Herdr](https://herdr.dev/)** installed.
 
-✅ **Checkpoint:** `cloudflared --version` and `syncthing --version` both work.
+✅ **Checkpoint:** Tailscale is installed and `syncthing --version` works.
 
 ---
 
-## Phase 1 — SSH to the box through Cloudflare
+## Phase 1 — Join the tailnet
 
-You must **not** `ssh ssh-dev.example.com` directly — that name resolves to
-Cloudflare's edge, which won't answer raw SSH, and the connection just hangs.
-Instead, route SSH through the Cloudflare Access proxy.
+Open Tailscale and sign in with the same account/tailnet as the Linux box:
 
-Add to `~/.ssh/config` on the Mac:
+```bash
+open -a Tailscale
+```
+
+Verify the Mac can see the box:
+
+```bash
+/Applications/Tailscale.app/Contents/MacOS/Tailscale status
+ping ai-box.<tailnet>.ts.net
+ssh <user>@ai-box.<tailnet>.ts.net
+```
+
+If you prefer a short SSH alias, add this to `~/.ssh/config`:
 
 ```sshconfig
 Host ai-box
-    HostName ssh-dev.example.com
+    HostName ai-box.<tailnet>.ts.net
     User <user>
-    ProxyCommand cloudflared access ssh --hostname %h
 ```
 
 Then connect:
@@ -50,9 +59,6 @@ Then connect:
 ```bash
 ssh ai-box
 ```
-
-The first time, a browser opens for the Cloudflare Access login (your email).
-After that it's just `ssh ai-box` from anywhere.
 
 ✅ **Checkpoint:** `ssh ai-box` drops you into a shell on the box.
 
@@ -127,16 +133,18 @@ ssh -L 8384:127.0.0.1:8384 ai-box
 
 ## Phase 4 — View apps running on the box
 
-Any dev server the box exposes via Caddy + the tunnel is reachable from the Mac
-(or any device) over HTTPS — **no VPN, no same-network requirement**:
+Any dev server the box exposes through TSDProxy is reachable from the Mac (or any
+tailnet device) over Tailscale HTTPS — **no public domain, no public tunnel,
+no same-network requirement**:
 
 ```
-https://review-dev.example.com      → box's localhost:3001
-https://storybook-dev.example.com   → box's localhost:6006
+https://review-dev.<tailnet>.ts.net      → box's localhost:3001
+https://storybook-dev.<tailnet>.ts.net   → box's localhost:6006
 ```
 
-Just open the URL in a browser. (You'll hit the Cloudflare Access login the first
-time per device.)
+Just open the URL in a browser while connected to Tailscale. If the service node
+was just created, the user may need to approve it in the Tailscale admin console
+or authenticate it through the TSDProxy dashboard.
 
 ✅ **Checkpoint:** A browser on the Mac loads an app served from the box.
 
@@ -147,21 +155,23 @@ time per device.)
 1. Open **IDE + Herdr** on the Mac → connected to the box.
 2. Start an **agent / build / dev server** → it runs **on the box**.
 3. File changes mirror back via **Syncthing** → visible in your Mac IDE.
-4. Open `https://<app>-dev.example.com` to see running apps.
+4. Open `https://<app>-dev.<tailnet>.ts.net` to see running apps.
 5. **Close the Mac whenever.** The box keeps working. Reconnect later, anywhere.
 
 ---
 
 ## Troubleshooting quick hits
 
-- **`ssh ai-box` hangs** → you're hitting the edge directly. Make sure the
-  `ProxyCommand cloudflared access ssh` line is in `~/.ssh/config`.
-- **Browser login loops** → your Cloudflare Access policy must allow your email;
-  check Zero Trust → Access → Applications on the box's domain.
+- **`ssh ai-box` fails** → confirm Tailscale is running on both devices and
+  MagicDNS resolves `ai-box.<tailnet>.ts.net`.
+- **`ssh` prompts for a password** → install your public key in
+  `~/.ssh/authorized_keys` on the box; the box guide disables password auth.
+- **Browser cannot resolve `<app>-dev.<tailnet>.ts.net`** → make sure the Mac is
+  connected to Tailscale and the TSDProxy service node exists/was approved.
 - **Files not syncing** → both devices must show **Connected** in Syncthing; check
   the folder is shared *and accepted* on both sides.
 - **App URL gives 502** → the dev server isn't running on the box, or it's bound
-  to `127.0.0.1` instead of `0.0.0.0`. See the box guide, Phase 4.
+  to `127.0.0.1` instead of `0.0.0.0`. See the box guide, Phase 5.
 - **Syncthing UIs collide** → forward the box UI to a different local port (8385).
 
 ⬅️ Box not set up yet? Start with [`setup-linux-box.md`](setup-linux-box.md).

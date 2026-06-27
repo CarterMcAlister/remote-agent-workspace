@@ -3,14 +3,15 @@
 > **For the agent reading this:** You are running on the always-on **Linux box**.
 > Work through these phases with the user, one at a time. Confirm each phase
 > succeeds before moving on. Stop and ask whenever a value is user-specific
-> (domain name, ports, folders). Never invent or commit secrets.
+> (tailnet name, auth keys, ports, folders). Never invent or commit secrets.
 
-This guide turns a fresh Ubuntu install into a secure, internet-reachable
-workspace using **Syncthing**, **Cloudflare Tunnel**, and **Caddy**.
+This guide turns a fresh Ubuntu install into a secure, tailnet-reachable
+workspace using **Syncthing**, **Tailscale**, and **TSDProxy**.
 
 **Placeholders** — replace everywhere they appear:
-- `example.com` → the user's Cloudflare-managed domain
+- `<tailnet>` → the user's Tailscale tailnet DNS name, usually something like `example.ts.net`
 - `<user>` → the box's Linux username
+- `ai-box` → the desired Tailscale machine name for the box
 - ports like `3001`, `6006` → the user's actual dev-server ports
 
 ---
@@ -25,7 +26,7 @@ sudo apt -y install unattended-upgrades
 sudo dpkg-reconfigure -plow unattended-upgrades
 
 # Basic tools
-sudo apt -y install curl git tmux ufw
+sudo apt -y install curl git tmux ufw ca-certificates gnupg
 ```
 
 **SSH keys, not passwords.** Ensure the user's public key is in
@@ -36,14 +37,54 @@ sudo sed -i 's/^#\?PasswordAuthentication.*/PasswordAuthentication no/' /etc/ssh
 sudo systemctl restart ssh
 ```
 
-> The firewall (`ufw`) can stay default-deny for inbound — the Cloudflare Tunnel
-> is **outbound only**, so you do not need to open any ports for remote access.
+> The firewall (`ufw`) can stay default-deny for inbound from the LAN/WAN. Remote
+> access comes through Tailscale, not through a router port forward.
 
-✅ **Checkpoint:** `sudo apt upgrade` is clean and SSH key login works.
+✅ **Checkpoint:** `sudo apt upgrade` is clean and SSH key login works locally/LAN.
 
 ---
 
-## Phase 1 — Syncthing (file mirror)
+## Phase 1 — Tailscale (private network)
+
+Install Tailscale from the official package repository:
+
+```bash
+curl -fsSL https://tailscale.com/install.sh | sh
+```
+
+Bring the box onto the user's tailnet. Use an interactive login for a one-off box,
+or a reusable auth key if the user already created one in the Tailscale admin UI.
+Do **not** paste auth keys into docs, commits, or shared logs.
+
+```bash
+# Interactive login; prints a URL the user opens in a browser.
+sudo tailscale up --hostname=ai-box --ssh
+
+# Alternative for headless provisioning, if the user supplies an auth key:
+# sudo tailscale up --hostname=ai-box --ssh --auth-key="$TAILSCALE_AUTHKEY"
+```
+
+Verify the node and MagicDNS name:
+
+```bash
+tailscale status
+tailscale ip -4
+getent hosts ai-box.<tailnet>.ts.net || true
+```
+
+If the user wants HTTPS certificates for tailnet services, enable HTTPS in the
+Tailscale admin console, then verify from the box:
+
+```bash
+tailscale cert ai-box.<tailnet>.ts.net
+```
+
+✅ **Checkpoint:** the box appears in the Tailscale admin console, and another
+tailnet device can `ssh <user>@ai-box.<tailnet>.ts.net`.
+
+---
+
+## Phase 2 — Syncthing (file mirror)
 
 Install and run Syncthing as a per-user service so it survives reboots.
 
@@ -55,9 +96,9 @@ sudo systemctl enable --now syncthing@<user>.service
 systemctl status syncthing@<user>.service
 ```
 
-The Web UI binds to `127.0.0.1:8384` (localhost only — good). The user will reach
-it from the Mac via an SSH tunnel (covered in the Mac guide). To get the box's
-**Device ID** for pairing:
+The Web UI binds to `127.0.0.1:8384` (localhost only — good). The user can reach
+it from the Mac via an SSH tunnel over Tailscale (covered in the Mac guide). To
+get the box's **Device ID** for pairing:
 
 ```bash
 syncthing --device-id
@@ -81,158 +122,224 @@ build
 
 ---
 
-## Phase 2 — Cloudflare Tunnel (secure ingress)
+## Phase 3 — Docker (runtime for TSDProxy)
 
-Install `cloudflared` and authenticate it to the user's Cloudflare account.
-
-```bash
-# Install (Debian/Ubuntu)
-curl -L https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64.deb -o cloudflared.deb
-sudo dpkg -i cloudflared.deb
-
-# Log in — opens a browser URL; user picks the example.com zone
-cloudflared tunnel login
-```
-
-Create a named tunnel (call it something memorable like `ai-box`):
+TSDProxy runs as a Docker container and watches the Docker socket for labeled app
+containers. Install Docker Engine:
 
 ```bash
-cloudflared tunnel create ai-box
-# note the Tunnel UUID and the credentials JSON path it prints
+sudo install -m 0755 -d /etc/apt/keyrings
+curl -fsSL https://download.docker.com/linux/ubuntu/gpg \
+  | sudo gpg --dearmor -o /etc/apt/keyrings/docker.gpg
+sudo chmod a+r /etc/apt/keyrings/docker.gpg
+
+. /etc/os-release
+echo \
+  "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.gpg] https://download.docker.com/linux/ubuntu \
+  ${VERSION_CODENAME} stable" \
+  | sudo tee /etc/apt/sources.list.d/docker.list > /dev/null
+
+sudo apt update
+sudo apt -y install docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+sudo usermod -aG docker <user>
 ```
 
-Write the config at `/etc/cloudflared/config.yml`. The **wildcard web ingress**
-means future apps need no tunnel edits — just DNS + Caddy:
+Log out and back in (or `newgrp docker`) so the user can run Docker without sudo.
+
+```bash
+docker version
+docker compose version
+```
+
+✅ **Checkpoint:** `docker run --rm hello-world` succeeds for `<user>`.
+
+---
+
+## Phase 4 — TSDProxy (tailnet hostnames → local ports)
+
+Create a small TSDProxy deployment. This setup supports both:
+
+- **Docker apps** via `tsdproxy.*` labels.
+- **Host dev servers** via a YAML proxy list targeting `host.docker.internal:<port>`.
+
+```bash
+mkdir -p ~/tsdproxy/config
+cd ~/tsdproxy
+```
+
+Create `docker-compose.yml`:
 
 ```yaml
-tunnel: ai-box
-credentials-file: /etc/cloudflared/<TUNNEL-UUID>.json
+services:
+  tsdproxy:
+    image: almeidapaulopt/tsdproxy:2
+    restart: unless-stopped
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock
+      - tsdproxy-data:/data
+      - ./config:/config
+    ports:
+      - "127.0.0.1:8080:8080" # dashboard; keep local and tunnel it over SSH if needed
+    extra_hosts:
+      - "host.docker.internal:host-gateway"
+    labels:
+      tsdproxy.enable: "true"
+      tsdproxy.name: "tsdproxy-dash"
+      tsdproxy.dash.visible: "false"
 
-ingress:
-  # SSH route — lets the Mac reach the box's sshd through Cloudflare Access
-  - hostname: "ssh-dev.example.com"
-    service: ssh://localhost:22
-
-  # All web apps -> Caddy on :80, which routes by hostname to the right port
-  - hostname: "*.example.com"
-    service: http://localhost:80
-
-  - service: http_status:404
+volumes:
+  tsdproxy-data:
 ```
 
-Install it as a system service:
+Create `config/tsdproxy.yaml`. If the user wants automatic proxy-node enrollment,
+put a Tailscale auth key in an environment file or secret and reference it here;
+otherwise leave `authKey` empty and authenticate new proxy nodes from the dashboard.
+
+```yaml
+defaultProxyProvider: default
+
+docker:
+  local:
+    host: unix:///var/run/docker.sock
+    targetHostname: host.docker.internal
+    defaultProxyProvider: default
+
+lists:
+  dev:
+    filename: /config/dev.yaml
+    defaultProxyProvider: default
+    defaultProxyAccessLog: true
+
+tailscale:
+  providers:
+    default:
+      authKey: ""
+      authKeyFile: ""
+      controlUrl: https://controlplane.tailscale.com
+  dataDir: /data/
+
+http:
+  hostname: 0.0.0.0
+  port: 8080
+
+dashboard:
+  adminAllowLocalhost: true
+
+log:
+  level: info
+  json: false
+  proxyAccessLog: true
+```
+
+Create an empty host-process proxy list at `config/dev.yaml`:
+
+```yaml
+# Add host dev servers here. Example:
+# review-dev:
+#   ports:
+#     443/https:
+#       targets:
+#         - http://host.docker.internal:3001
+```
+
+Start TSDProxy:
 
 ```bash
-sudo cloudflared service install
-sudo systemctl enable --now cloudflared
-systemctl status cloudflared
+docker compose up -d
+docker compose ps
+docker compose logs -f tsdproxy
 ```
 
-Add the SSH DNS route (web routes come per-app later):
+Open the dashboard through an SSH tunnel from the Mac when needed:
 
 ```bash
-cloudflared tunnel route dns ai-box ssh-dev.example.com
+ssh -L 8080:127.0.0.1:8080 ai-box
+# then open http://127.0.0.1:8080 on the Mac
 ```
 
-> **Protect everything with Cloudflare Access.** In Cloudflare Zero Trust →
-> Access → Applications, add `ssh-dev.example.com` (self-hosted / SSH) and your
-> web hostnames, each with a policy allowing **only the user's email**. Without
-> this, these hostnames are public.
-
-✅ **Checkpoint:** `systemctl status cloudflared` is running; the SSH route resolves.
+✅ **Checkpoint:** the TSDProxy container is healthy, and the dashboard is reachable
+through the SSH tunnel.
 
 ---
 
-## Phase 3 — Caddy (friendly names → local ports)
-
-```bash
-sudo apt -y install debian-keyring debian-archive-keyring apt-transport-https curl
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/gpg.key' | sudo gpg --dearmor -o /usr/share/keyrings/caddy-stable-archive-keyring.gpg
-curl -1sLf 'https://dl.cloudsmith.io/public/caddy/stable/debian.deb.txt' | sudo tee /etc/apt/sources.list.d/caddy-stable.list
-sudo apt update && sudo apt -y install caddy
-```
-
-Replace `/etc/caddy/Caddyfile`. Caddy only serves **plain HTTP on :80** because
-Cloudflare already terminates HTTPS at the edge:
-
-```caddyfile
-{
-    # Cloudflare handles public HTTPS; Caddy serves local plain HTTP on :80.
-    auto_https off
-}
-
-# The http:// prefix forces Caddy to listen on :80 (where the tunnel forwards).
-http://review-dev.example.com {
-    reverse_proxy localhost:3001
-}
-```
-
-> **Gotcha:** `auto_https off` alone still makes Caddy bind `:443`. The `http://`
-> prefix on each site address is what forces plain HTTP on `:80`.
-
-Validate and reload:
-
-```bash
-sudo caddy validate --config /etc/caddy/Caddyfile
-sudo systemctl reload caddy
-```
-
-✅ **Checkpoint:** `caddy validate` says *Valid configuration* and the service reloads.
-
----
-
-## Phase 4 — Add an app (repeat per project)
+## Phase 5 — Add an app (repeat per project)
 
 This is the loop you'll run for every new dev server. Example: an app on `:6006`
-(e.g. Storybook) at `storybook-dev.example.com`.
+(e.g. Storybook) at `https://storybook-dev.<tailnet>.ts.net`.
 
-**1. Run the dev server bound to all interfaces** so Caddy can reach it:
+### Option A: host process / tmux dev server
+
+**1. Run the dev server bound to all interfaces** so the Docker-host gateway can
+reach it:
 
 ```bash
 cd ~/remote-projects/<project>
 npm run dev -- --host 0.0.0.0 --port 6006
 ```
 
-For **Vite**, also allow the public Host header in `vite.config.js`:
+For **Vite**, also allow the tailnet Host header in `vite.config.js`:
 
 ```js
 export default {
-  server: { host: '0.0.0.0', port: 6006, allowedHosts: ['.example.com'] },
+  server: {
+    host: '0.0.0.0',
+    port: 6006,
+    allowedHosts: ['.ts.net'],
+  },
 }
 ```
 
-**2. Add the DNS route** (points the hostname at the tunnel):
+**2. Add a TSDProxy list entry** to `~/tsdproxy/config/dev.yaml`:
+
+```yaml
+storybook-dev:
+  ports:
+    443/https:
+      targets:
+        - http://host.docker.internal:6006
+```
+
+TSDProxy reloads list files automatically. Watch logs if the new node does not
+appear:
 
 ```bash
-cloudflared tunnel route dns ai-box storybook-dev.example.com
+cd ~/tsdproxy
+docker compose logs -f tsdproxy
 ```
 
-**3. Add a Caddy block** to `/etc/caddy/Caddyfile`:
+**3. Approve/authenticate the new Tailscale service node** if your TSDProxy setup
+is not using an auth key. Then visit:
 
-```caddyfile
-http://storybook-dev.example.com {
-    reverse_proxy localhost:6006
-}
+```text
+https://storybook-dev.<tailnet>.ts.net
 ```
 
-**4. Reload Caddy:**
+### Option B: Dockerized app
+
+Add labels to the app's Compose service:
+
+```yaml
+services:
+  storybook:
+    image: your-storybook-image
+    labels:
+      tsdproxy.enable: "true"
+      tsdproxy.name: "storybook-dev"
+      tsdproxy.port.1: "443/https:6006/http"
+```
+
+Then recreate the service:
 
 ```bash
-sudo caddy validate --config /etc/caddy/Caddyfile && sudo systemctl reload caddy
+docker compose up -d
 ```
 
-**5. (Recommended) Protect it** in Cloudflare Zero Trust → Access → Applications:
-add `storybook-dev.example.com` with a policy allowing only the user's email.
-
-Visit `https://storybook-dev.example.com`. **No tunnel restart needed** thanks to
-the wildcard ingress.
-
-> Keep a port map somewhere (a comment in the Caddyfile or a `PORTS.md`) so URLs
-> stay stable: `3001 → review`, `6006 → storybook`, etc.
+> Keep a port map somewhere (`PORTS.md` or the top of `config/dev.yaml`) so URLs
+> stay stable: `3001 → review-dev`, `6006 → storybook-dev`, etc.
 
 ---
 
-## Phase 5 — Make work survive logout
+## Phase 6 — Make work survive logout
 
 Background processes die with your session. Run dev servers and agents inside
 **tmux** (or a `systemd` unit for permanent ones):
@@ -250,14 +357,15 @@ This is what makes "close the Mac, work keeps running" actually true.
 ## Service cheat-sheet
 
 ```bash
-# Cloudflare Tunnel
-systemctl status cloudflared
-sudo systemctl restart cloudflared        # after editing /etc/cloudflared/config.yml
-journalctl -u cloudflared -f
+# Tailscale
+systemctl status tailscaled
+tailscale status
+tailscale serve status || true
 
-# Caddy
-sudo systemctl reload caddy               # after editing the Caddyfile
-journalctl -u caddy -f
+# TSDProxy
+cd ~/tsdproxy && docker compose ps
+cd ~/tsdproxy && docker compose logs -f tsdproxy
+cd ~/tsdproxy && docker compose restart tsdproxy   # after editing tsdproxy.yaml
 
 # Syncthing
 systemctl status syncthing@<user>.service
@@ -267,12 +375,17 @@ systemctl status syncthing@<user>.service
 
 ## Troubleshooting quick hits
 
-- **TLS handshake fails at edge** → hostname is two levels deep (`*.dev.*`), not
-  covered by free SSL. Use a single-level `<app>-dev` name.
-- **502 / can't reach app** → dev server not running or wrong port. Check
+- **`ssh ai-box.<tailnet>.ts.net` fails** → confirm both devices are online in
+  `tailscale status`, MagicDNS is enabled, and the box has `tailscale up --ssh`.
+- **TSDProxy service node never appears** → check `docker compose logs -f tsdproxy`,
+  confirm the auth key/provider config, and approve the node in the Tailscale admin UI if required.
+- **App URL gives 502 / bad gateway** → the dev server isn't running, the port is
+  wrong, or it is bound to `127.0.0.1` instead of `0.0.0.0`. Check
   `curl http://localhost:<port>` on the box.
-- **Vite "host not allowed" (403)** → add `allowedHosts: ['.example.com']`.
-- **Caddy not answering on :80** → make sure each site address has the `http://` prefix.
-- **App reachable but unprotected** → you forgot the Cloudflare Access policy.
+- **Vite "host not allowed" (403)** → add `allowedHosts: ['.ts.net']` or the exact
+  `'<app>-dev.<tailnet>.ts.net'` hostname.
+- **Dashboard exposed too broadly** → keep the dashboard port bound to
+  `127.0.0.1:8080` and reach it through `ssh -L`, or publish it as its own
+  authenticated TSDProxy service.
 
 ➡️ Once the box is up, set up the Mac: [`setup-mac.md`](setup-mac.md).
