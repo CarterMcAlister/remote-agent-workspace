@@ -6,7 +6,7 @@
 This is a blueprint for a **remote-first coding setup**: your IDE stays on your
 Mac, but every long-running task — build agents, test suites, dev servers,
 autonomous coding agents — lives on an always-on Linux mini PC. You connect to
-it over the internet, so "where you are" stops mattering.
+it through your private Tailscale network, so "where you are" stops mattering.
 
 ---
 
@@ -24,11 +24,11 @@ it over the internet, so "where you are" stops mattering.
    │                              │ thing │    identical both ways)       │
    └──────────────────────────────┘       └───────────────┬──────────────┘
                   ▲                                        │
-                  │                              Cloudflare Tunnel (outbound)
-                  │  https://app-dev.example.com           │
+                  │                              Tailscale mesh + TSDProxy
+                  │  https://app-dev.<tailnet>.ts.net      │
                   └────────────────────────────────────────┘
                      view any app running on the box,
-                     from any network, over HTTPS
+                     from any device on your tailnet
 ```
 
 **Close your Mac and the box keeps running.** Reopen it tomorrow on a
@@ -44,7 +44,7 @@ ever running on the Mac.
 | Agents die when you close your laptop | Agents run 24/7 on the box |
 | Heavy builds drain your battery & fans | Heavy work offloads to the mini PC |
 | "Works on my machine" drift | One stable Linux environment |
-| Dev servers only reachable on your LAN | Reachable anywhere over HTTPS |
+| Dev servers only reachable on your LAN | Reachable anywhere on your tailnet |
 | Tied to one desk / one network | Work from anywhere, any device |
 
 ---
@@ -55,8 +55,8 @@ ever running on the Mac.
 |------|------|-----------|
 | **[Herdr](https://herdr.dev/)** (remote mode) | Remote connection | Your IDE/terminal on the Mac drives the box over SSH |
 | **Syncthing** | File sync | Keeps the same project folders identical on both machines |
-| **Cloudflare Tunnel** | Secure ingress | Exposes the box to the internet with **no open ports** |
-| **Caddy** | Reverse proxy | Maps friendly domains → local ports on the box |
+| **[Tailscale](https://tailscale.com/)** | Private network | Gives the Mac, box, and apps stable private names with no public ingress |
+| **[TSDProxy](https://almeidapaulopt.github.io/tsdproxy/)** | Tailnet reverse proxy | Publishes each dev app as its own HTTPS tailnet hostname |
 
 These four are the whole stack. Everything else is just your normal coding tools.
 
@@ -84,10 +84,10 @@ small fanless mini PC is perfect — low power draw, silent, cheap.
 ## How the workflow actually feels
 
 1. Open your **IDE on the Mac** — your projects are right there in a folder.
-2. Open **Herdr in remote mode** → it SSHes into the box.
+2. Open **Herdr in remote mode** → it SSHes into the box over Tailscale.
 3. Kick off an **agent / build / dev server** — it runs **on the box**.
 4. Edits the agent makes land in the synced folder → **appear instantly in your Mac IDE**.
-5. Need to see a running app? Open `https://<app>-dev.example.com` — served straight off the box.
+5. Need to see a running app? Open `https://<app>-dev.<tailnet>.ts.net` — TSDProxy serves it from the box.
 6. Shut the Mac. Walk away. The box keeps working. Come back whenever.
 
 ---
@@ -99,8 +99,8 @@ coding agent** running on that machine and let it work through the steps with yo
 
 | Run this on… | Guide | What it does |
 |---|---|---|
-| 🐧 **The Linux box** | [`docs/setup-linux-box.md`](docs/setup-linux-box.md) | Installs Syncthing, Cloudflare Tunnel, Caddy; exposes the box securely |
-| 🍎 **The Mac** | [`docs/setup-mac.md`](docs/setup-mac.md) | Sets up Herdr remote, Syncthing pairing, and the SSH connection |
+| 🐧 **The Linux box** | [`docs/setup-linux-box.md`](docs/setup-linux-box.md) | Installs Syncthing, Tailscale, Docker, and TSDProxy; exposes dev apps on the tailnet |
+| 🍎 **The Mac** | [`docs/setup-mac.md`](docs/setup-mac.md) | Sets up Tailscale, Herdr remote, Syncthing pairing, and the SSH connection |
 
 New to the moving parts? Start with **[`docs/concepts.md`](docs/concepts.md)** for
 the "why" behind each piece.
@@ -122,16 +122,19 @@ the "why" behind each piece.
 
 ## A note on security
 
-This setup is reachable from the public internet, so treat it that way:
+This setup is private by default because access is through your Tailscale tailnet,
+not the public internet:
 
-- Put **Cloudflare Access** in front of every web app and the SSH route — allow
-  only your own identity/email.
-- Keep the box patched (`unattended-upgrades`), use SSH keys (not passwords).
-- Never commit tunnel credentials, certs, or `.json` secrets to git.
+- Require Tailscale login for every device that can reach the box.
+- Keep TSDProxy's dashboard and published apps reachable only on the tailnet unless
+  you explicitly enable Tailscale Funnel for a specific service.
+- Keep the box patched (`unattended-upgrades`), use SSH keys (not passwords), and
+  disable SSH password auth.
+- Never commit Tailscale auth keys, TSDProxy state, certs, or other secrets to git.
 
 Details are in the setup guides.
 
 ---
 
-*This is a generalized blueprint. Swap `example.com`, ports, and folder names for
-your own. The architecture is the point — the specific names don't matter.*
+*This is a generalized blueprint. Swap `<tailnet>.ts.net`, ports, and folder names
+for your own. The architecture is the point — the specific names don't matter.*
